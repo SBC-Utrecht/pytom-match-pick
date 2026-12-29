@@ -357,6 +357,21 @@ class TestTMJob(unittest.TestCase):
                 voxel_size=1.0,
                 tomogram_mask=TEST_BROKEN_TOMOGRAM_MASK,
             )
+        # Test tomogram mask without values inside the search volume
+        with self.assertRaisesRegex(ValueError, "inside the search volume"):
+            TMJob(
+                "0",
+                10,
+                TEST_TOMOGRAM,
+                TEST_TEMPLATE,
+                TEST_MASK,
+                TEST_DATA_DIR,
+                ts_metadata=TS_METADATA,
+                angle_increment=ANGULAR_SEARCH,
+                voxel_size=1.0,
+                search_x=[0, 50],
+                tomogram_mask=TEST_EXTRACTION_MASK_INSIDE,
+            )
         # Test wrong size template mask
         with self.assertRaisesRegex(ValueError, str(TOMO_SHAPE)):
             TMJob(
@@ -917,6 +932,33 @@ class TestTMJob(unittest.TestCase):
         job.tomogram_mask = TEST_EXTRACTION_MASK_INSIDE
         job.split_volume_search((10, 10, 10))
         self.assertLess(len(job.sub_jobs), 10 * 10 * 10)
+
+        # When the search is restricted along x, y or z the mask should be read at the
+        # position of each subvolume in the tomogram: the mask has values from 70 to
+        # 90 in x, which is in the last two of the three subvolumes.
+        job = TMJob(
+            "0",
+            10,
+            TEST_TOMOGRAM,
+            TEST_TEMPLATE,
+            TEST_MASK,
+            TEST_DATA_DIR,
+            ts_metadata=TS_METADATA,
+            angle_increment=ANGULAR_SEARCH,
+            voxel_size=1.0,
+            search_x=[40, 100],
+            tomogram_mask=TEST_EXTRACTION_MASK_INSIDE,
+        )
+        sub_jobs = job.split_volume_search((3, 1, 1))
+        self.assertEqual(len(sub_jobs), 2)
+        for sub_job in sub_jobs:
+            # start and end in the tomogram of the data unique to this subvolume
+            start = sub_job.search_origin[0] + sub_job.sub_start[0]
+            end = start + sub_job.sub_step[0]
+            self.assertTrue(
+                start < 90 and end > 70,
+                msg="a subvolume without tomogram mask values was not skipped",
+            )
 
     def test_splitting_with_offsets(self):
         # check if subjobs have correct offsets for the main job,

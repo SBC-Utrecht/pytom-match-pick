@@ -70,6 +70,9 @@ def split_job_efficiently(
     """Do volume and angle splits in such a way that we can fill any number of gpus
     with the same number of jobs for each gpu and the least amount of tomogram loading
 
+    A tomogram mask can leave fewer subvolumes than volume_splits asks for, the angle
+    split is therefore based on the subvolumes that are actually searched.
+
     Parameters
     ----------
     job: pytom_tm.tmjob.TMJob
@@ -79,24 +82,30 @@ def split_job_efficiently(
     gpus: int
       number of gpus to split for
     """
-    n_pieces = reduce(lambda x, y: x * y, volume_splits)
+    # do volume splits
+    if reduce(lambda x, y: x * y, volume_splits) > 1:
+        jobs = job.split_volume_search(volume_splits)
+    else:
+        jobs = [job]
+
+    # subvolumes without any positive value in the tomogram mask are skipped, so
+    # count the subvolumes that are left instead of the ones that were asked for
+    n_pieces = len(jobs)
     least_total_jobs = lcm(n_pieces, gpus)
     n_angle_splits = least_total_jobs // n_pieces
 
     if n_angle_splits > job.n_rotations:
         # This should not happen for any sane setup,
         # as the number of angles is normally in the 1000s
+        if jobs[0] is not job:
+            # undo the volume split to leave the job as it was passed
+            job.sub_jobs = []
+            job.clear_filtered_tomogram()
         raise ValueError(
             "Can't fill the assigned nuber of GPUs!"
             f" number of assigned gpus: {gpus}, "
             f" maximum number of possible jobs: {n_pieces * job.n_rotations}"
         )
-
-    # do volume splits
-    if n_pieces > 1:
-        jobs = job.split_volume_search(volume_splits)
-    else:
-        jobs = [job]
 
     # do angle splits
     if n_angle_splits > 1:
@@ -140,10 +149,12 @@ def run_job_parallel(
 
     try:
         # ================== Execution of jobs =========================
-        if len(jobs) == 1:
+        if len(jobs) == 1 and jobs[0] is main_job:
             return main_job.start_job(gpu_ids[0], return_volumes=True)
 
-        elif len(jobs) >= len(gpu_ids):
+        else:
+            # A tomogram mask can leave a single subvolume of a split job: this is a
+            # sub job that needs to run and be merged like any other split.
             results = []
 
             with mp.Manager() as manager:

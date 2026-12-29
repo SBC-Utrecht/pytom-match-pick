@@ -486,6 +486,16 @@ class TMJob:
                     "No values larger than 0 found in the tomogram mask: "
                     f"{tomogram_mask}"
                 )
+            search_slices = [
+                slice(origin, origin + size)
+                for origin, size in zip(self.search_origin, self.search_size)
+            ]
+            if np.all(temp[*search_slices] <= 0):
+                raise ValueError(
+                    "No values larger than 0 found in the tomogram mask inside the "
+                    "search volume (set by search_x, search_y and search_z): "
+                    f"{tomogram_mask}"
+                )
 
         self.whole_start = None
         # For the main job these are always [0,0,0] and self.search_size, for sub_jobs
@@ -825,7 +835,8 @@ class TMJob:
 
         search_size = self.search_size
         if self.tomogram_mask is not None:
-            # This should have some positve values after the check in the __init__
+            # This should have some positve values inside the search volume after the
+            # check in the __init__
             tomogram_mask = read_mrc(self.tomogram_mask)
         else:
             tomogram_mask = None
@@ -856,9 +867,13 @@ class TMJob:
             # check if this contains any of the unique data points are where
             # tomo_mask > 0
             if tomogram_mask is not None:
+                # whole_start is relative to the search volume of this job, while
+                # the mask has the shape of the full tomogram
                 slices = [
-                    slice(origin, origin + step)
-                    for origin, step in zip(whole_start, sub_step)
+                    slice(offset + start, offset + start + step)
+                    for offset, start, step in zip(
+                        self.search_origin, whole_start, sub_step
+                    )
                 ]
                 if np.all(tomogram_mask[*slices] <= 0):
                     # No non-masked unique data-points, skipping
