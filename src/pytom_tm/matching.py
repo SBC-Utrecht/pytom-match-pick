@@ -305,7 +305,7 @@ class TemplateMatchingGPU:
             )
 
             self.stats["variance"] += (
-                square_sum_kernel(self.plan.ccc_map * roi_mask) / roi_size
+                masked_square_sum(self.plan.ccc_map, roi_mask) / roi_size
             )
 
             if self.noise_correction:
@@ -445,14 +445,28 @@ update_noise_template_results_kernel = cp.ElementwiseKernel(
 )
 
 
-"""Calculate the sum of squares in a volume. Mean is assumed to be 0 which makes this 
-operation a lot faster."""
-square_sum_kernel = cp.ReductionKernel(
-    "T x",  # input params
-    "T y",  # output params
-    "x * x",  # pre-processing expression
-    "a + b",  # reduction operation
-    "y = a",  # post-reduction output processing
-    "0",  # identity value
-    "variance",  # kernel name
-)
+def masked_square_sum(
+    volume: cpt.NDArray[float], mask: cpt.NDArray[bool]
+) -> cpt.NDArray[float]:
+    """Calculate the sum of squares in the masked region of a volume. Mean is assumed
+    to be 0 which makes this operation a lot faster.
+
+    The sum is calculated with cp.sum() and not with a cp.ReductionKernel: for a
+    reduction of a full volume to a single value the generic reduction kernel of cupy
+    is slow, it dominated the time per rotation for large volumes, while cp.sum() on a
+    contiguous array runs as a CUB reduction.
+
+    Parameters
+    ----------
+    volume: cpt.NDArray[float]
+        volume to calculate the sum of squares for
+    mask: cpt.NDArray[bool]
+        boolean array with the shape of the volume, only values where the mask is
+        True are included
+
+    Returns
+    -------
+    square_sum: cpt.NDArray[float]
+        0-dimensional array with the sum of squares
+    """
+    return cp.sum(cp.square(volume * mask))

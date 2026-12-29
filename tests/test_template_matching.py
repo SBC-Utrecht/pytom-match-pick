@@ -1,11 +1,12 @@
 import unittest
 
+import cupy as cp
 import numpy as np
 import voltools as vt
 
 from pytom_tm.angles import angle_to_angle_list
 from pytom_tm.mask import spherical_mask
-from pytom_tm.matching import TemplateMatchingGPU
+from pytom_tm.matching import TemplateMatchingGPU, masked_square_sum
 
 
 class TestTM(unittest.TestCase):
@@ -18,6 +19,22 @@ class TestTM(unittest.TestCase):
         self.mask = spherical_mask(self.t_size, 5, 0.5)
         self.gpu_id = "gpu:0"
         self.angles = angle_to_angle_list(38.53)
+
+    def test_masked_square_sum(self):
+        rng = np.random.default_rng(0)
+        volume = rng.normal(size=(100, 107, 59)).astype(np.float32)
+        mask = np.zeros(volume.shape, dtype=bool)
+        mask[10:90, 5:100, :50] = True
+        # the mask of the statistics is a flipped view in the search
+        mask = mask[::-1, ::-1, ::-1]
+        expected = np.sum(volume[mask].astype(np.float64) ** 2)
+        square_sum = float(masked_square_sum(cp.asarray(volume), cp.asarray(mask)))
+        self.assertAlmostEqual(
+            square_sum / expected,
+            1.0,
+            places=5,
+            msg="Sum of squares in the masked region differs from the numpy result",
+        )
 
     def test_search_spherical_mask(self):
         angle_id = 100
