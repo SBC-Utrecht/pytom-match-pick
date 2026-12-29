@@ -248,6 +248,9 @@ class TemplateMatchingGPU:
         roi_mask = cp.flip(cp.roll(roi_mask, -shift, (0, 1, 2)))
         roi_size = self.plan.scores[roi_mask].size
 
+        # the inverse transform in correlate() is not scaled, the kernels divide by this
+        n_voxels = cp.float32(self.plan.template_padded.size)
+
         if self.mask_is_spherical:  # Then we only need to calculate std volume once
             self.plan.mask_padded[pad_index] = self.plan.mask
             self.plan.std_volume = (
@@ -295,18 +298,23 @@ class TemplateMatchingGPU:
 
             self.correlate(pad_index)
 
-            # Update the scores and angle_lists
-            update_results_kernel(
+            # Normalise the correlation, update the scores and angle_lists, and leave
+            # the squared scores of the statistics region in ccc_map: a single pass
+            # over the volume
+            normalise_and_update_results_kernel(
                 self.plan.scores,
                 self.plan.ccc_map,
+                self.plan.std_volume,
+                n_voxels,
                 angle_id,
+                roi_mask,
                 self.plan.scores,
                 self.plan.angles,
+                self.plan.ccc_map,
             )
 
-            self.stats["variance"] += (
-                square_sum_kernel(self.plan.ccc_map * roi_mask) / roi_size
-            )
+            # Mean is assumed to be 0, so the variance is the mean of the squares
+            self.stats["variance"] += cp.sum(self.plan.ccc_map) / roi_size
 
             if self.noise_correction:
                 # Rotate noise template texture into template
@@ -323,6 +331,8 @@ class TemplateMatchingGPU:
                 update_noise_template_results_kernel(
                     self.plan.noise_scores,
                     self.plan.ccc_map,
+                    self.plan.std_volume,
+                    n_voxels,
                     self.plan.noise_scores,
                 )
 
@@ -355,7 +365,8 @@ class TemplateMatchingGPU:
         return results
 
     def correlate(self, padding_index: tuple[slice, slice, slice]):
-        """Correlate template and tomogram.
+        """Correlate template and tomogram. The unnormalised correlation is stored in
+        self.plan.ccc_map, see the comment at the end of this function.
 
         Parameters
         ----------
@@ -377,14 +388,18 @@ class TemplateMatchingGPU:
         # Paste in center
         self.plan.template_padded[padding_index] = self.plan.template
 
-        # Fast local correlation function between volume and template, norm is the
-        # standard deviation at each point in the volume in the masked area
-        self.plan.ccc_map = (
-            irfftn(
-                self.plan.volume_rft_conj * rfftn(self.plan.template_padded),
-                s=self.plan.template_padded.shape,
-            )
-            / self.plan.std_volume
+        # Fast local correlation function between volume and template. The result is
+        # not yet a normalised score: it still has to be divided by the number of voxels
+        # (norm="forward" leaves out the scaling of the inverse transform) and by the
+        # standard deviation at each point in the volume in the masked area. The kernels
+        # that read ccc_map do both in the pass they make over the volume anyway. The
+        # product is a temporary array, so the inverse transform can overwrite it
+        # instead of making a copy first.
+        self.plan.ccc_map = irfftn(
+            self.plan.volume_rft_conj * rfftn(self.plan.template_padded),
+            s=self.plan.template_padded.shape,
+            norm="forward",
+            overwrite_x=True,
         )
 
 
@@ -427,32 +442,36 @@ def std_under_mask_convolution(
     return std_v
 
 
-"""Update scores and angles if a new maximum is found."""
-update_results_kernel = cp.ElementwiseKernel(
-    "float32 scores, float32 ccc_map, float32 angles",
-    "float32 scores_out, float32 angles_out",
-    "if (scores < ccc_map) {scores_out = ccc_map; angles_out = angles;}",
-    "update_results",
+"""Normalise the correlation of one rotation and update scores and angles if a new
+maximum is found. The correlation comes from an unscaled inverse transform, so it is
+divided by the number of voxels and by the local standard deviation. The squared score
+is written to ccc_squared where stats_roi is True and 0 elsewhere, so its sum is the
+sum of squares for the search statistics. Scaling, normalising, updating and masking in
+one kernel is one pass over the volume instead of five; the results are the same.
+
+The kernel is called with the correlation map as cc_map and as ccc_squared, and the
+scores as scores and as scores_out, to work in place."""
+normalise_and_update_results_kernel = cp.ElementwiseKernel(
+    "float32 scores, float32 cc_map, float32 std_volume, float32 n_voxels, "
+    "float32 angles, bool stats_roi",
+    "float32 scores_out, float32 angles_out, float32 ccc_squared",
+    """
+    float ccc = cc_map / n_voxels / std_volume;
+    if (scores < ccc) {scores_out = ccc; angles_out = angles;}
+    ccc_squared = stats_roi ? ccc * ccc : 0.0f;
+    """,
+    "normalise_and_update_results",
 )
 
 
-"""Update scores for noise template"""
+"""Normalise the correlation of one rotation of the noise template (see
+normalise_and_update_results_kernel) and update the noise scores."""
 update_noise_template_results_kernel = cp.ElementwiseKernel(
-    "float32 scores, float32 ccc_map",
+    "float32 scores, float32 cc_map, float32 std_volume, float32 n_voxels",
     "float32 scores_out",
-    "if (scores < ccc_map) {scores_out = ccc_map;}",
+    """
+    float ccc = cc_map / n_voxels / std_volume;
+    if (scores < ccc) {scores_out = ccc;}
+    """,
     "update_noise_template_results",
-)
-
-
-"""Calculate the sum of squares in a volume. Mean is assumed to be 0 which makes this 
-operation a lot faster."""
-square_sum_kernel = cp.ReductionKernel(
-    "T x",  # input params
-    "T y",  # output params
-    "x * x",  # pre-processing expression
-    "a + b",  # reduction operation
-    "y = a",  # post-reduction output processing
-    "0",  # identity value
-    "variance",  # kernel name
 )
