@@ -1222,6 +1222,33 @@ class TestTMJob(unittest.TestCase):
                     5,
                 )
 
+    def test_extraction_removes_a_sphere_around_each_peak(self):
+        # particle_diameter=10 gives a radius of 5 voxels around each kept peak
+        job = self.job.copy()
+        job.tomo_id = "sphere_cut"
+        job.job_stats = {"variance": 1.0, "std": 1.0, "search_space": 1}
+        scores = np.zeros(TOMO_SHAPE, dtype=np.float32)
+        scores[40, 40, 30] = 1.0
+        # 4 voxels along each axis, so ~6.9 voxels away: outside the sphere
+        scores[44, 44, 34] = 0.9
+        # 4 voxels away along z: inside the sphere
+        scores[40, 40, 26] = 0.8
+        write_mrc(TEST_DATA_DIR.joinpath("sphere_cut_scores.mrc"), scores, 1.0)
+        write_mrc(
+            TEST_DATA_DIR.joinpath("sphere_cut_angles.mrc"),
+            np.zeros(TOMO_SHAPE, dtype=np.float32),
+            1.0,
+        )
+        _df, peak_scores = extract_particles(
+            job, 10, particle_diameter=10, cut_off=0.5, create_plot=False
+        )
+        self.assertEqual(
+            len(peak_scores),
+            2,
+            msg="Only peaks within the particle radius should be removed after "
+            "a peak is extracted.",
+        )
+
     def test_get_defocus_offsets(self):
         ts_metadata = TiltSeriesMetaData(tilt_angles=list(range(-51, 54, 3)))
         x_offset_um = 200 * 13.79 * 1e-4

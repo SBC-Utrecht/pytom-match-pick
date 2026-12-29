@@ -324,7 +324,9 @@ def extract_particles(
 
     # mask for iteratively selecting peaks
     cut_box = int(particle_radius_px) * 2 + 1
-    cut_mask = (spherical_mask(cut_box, particle_radius_px, cut_box // 2) == 0) * 1
+    cut_mask = (
+        spherical_mask(cut_box, particle_radius_px, center=cut_box // 2) == 0
+    ) * 1
 
     # data for star file
     pixel_size = job.voxel_size
