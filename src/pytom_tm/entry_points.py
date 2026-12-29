@@ -778,8 +778,11 @@ def match_template(argv=None):
         required=False,
         action=CheckFileExists,
         help="Here you can provide a mask for matching with dimensions (in pixels) "
-        "equal to the tomogram. If a subvolume only has values <= 0 for this mask it "
-        "will be skipped.",
+        "equal to the tomogram. The search is restricted to the bounding box of the "
+        "values > 0 in this mask, extended by half the template size, so the score "
+        "and angle maps get the size of that box. Along an axis where --search-x, "
+        "--search-y or --search-z is set, that range is used instead. If a subvolume "
+        "only has values <= 0 for this mask it will be skipped.",
     )
 
     filter_group = parser.add_argument_group("Filter control")

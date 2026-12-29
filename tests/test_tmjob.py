@@ -43,6 +43,7 @@ TEST_WRONG_SIZE_TOMO_MASK = TEST_DATA_DIR.joinpath("wrong_size_tomogram_mask.mrc
 TEST_EXTRACTION_MASK_OUTSIDE = TEST_DATA_DIR.joinpath("extraction_mask_outside.mrc")
 TEST_EXTRACTION_MASK_INSIDE = TEST_DATA_DIR.joinpath("extraction_mask_inside.mrc")
 TEST_EXTRACTION_MASK_INT8 = TEST_DATA_DIR.joinpath("extraction_mask_int8.mrc")
+TEST_TOMOGRAM_MASK_EDGE = TEST_DATA_DIR.joinpath("tomogram_mask_edge.mrc")
 TEST_TEMPLATE = TEST_DATA_DIR.joinpath("template.mrc")
 TEST_TEMPLATE_UNEQUAL_SPACING = TEST_DATA_DIR.joinpath("template_unequal_spacing.mrc")
 TEST_TEMPLATE_NOT_CUBIC = TEST_DATA_DIR.joinpath("template_not_cubic.mrc")
@@ -356,6 +357,21 @@ class TestTMJob(unittest.TestCase):
                 angle_increment=ANGULAR_SEARCH,
                 voxel_size=1.0,
                 tomogram_mask=TEST_BROKEN_TOMOGRAM_MASK,
+            )
+        # Test tomogram mask without values inside the search volume
+        with self.assertRaisesRegex(ValueError, "inside the search volume"):
+            TMJob(
+                "0",
+                10,
+                TEST_TOMOGRAM,
+                TEST_TEMPLATE,
+                TEST_MASK,
+                TEST_DATA_DIR,
+                ts_metadata=TS_METADATA,
+                angle_increment=ANGULAR_SEARCH,
+                voxel_size=1.0,
+                search_x=[0, 50],
+                tomogram_mask=TEST_EXTRACTION_MASK_INSIDE,
             )
         # Test wrong size template mask
         with self.assertRaisesRegex(ValueError, str(TOMO_SHAPE)):
@@ -917,6 +933,130 @@ class TestTMJob(unittest.TestCase):
         job.tomogram_mask = TEST_EXTRACTION_MASK_INSIDE
         job.split_volume_search((10, 10, 10))
         self.assertLess(len(job.sub_jobs), 10 * 10 * 10)
+
+        # When the search is restricted along x, y or z the mask should be read at the
+        # position of each subvolume in the tomogram: the mask has values from 70 to
+        # 90 in x, which is in the last two of the three subvolumes.
+        job = TMJob(
+            "0",
+            10,
+            TEST_TOMOGRAM,
+            TEST_TEMPLATE,
+            TEST_MASK,
+            TEST_DATA_DIR,
+            ts_metadata=TS_METADATA,
+            angle_increment=ANGULAR_SEARCH,
+            voxel_size=1.0,
+            search_x=[40, 100],
+            tomogram_mask=TEST_EXTRACTION_MASK_INSIDE,
+        )
+        sub_jobs = job.split_volume_search((3, 1, 1))
+        self.assertEqual(len(sub_jobs), 2)
+        for sub_job in sub_jobs:
+            # start and end in the tomogram of the data unique to this subvolume
+            start = sub_job.search_origin[0] + sub_job.sub_start[0]
+            end = start + sub_job.sub_step[0]
+            self.assertTrue(
+                start < 90 and end > 70,
+                msg="a subvolume without tomogram mask values was not skipped",
+            )
+
+    def test_tomogram_mask_search_box(self):
+        # Without search ranges only the bounding box of the tomogram mask is
+        # searched, extended by half the template size. The mask has values in
+        # [70:90, 15:35, 30:50].
+        overhang = sum(divmod(TEMPLATE_SIZE, 2))
+        job = TMJob(
+            "0",
+            10,
+            TEST_TOMOGRAM,
+            TEST_TEMPLATE,
+            TEST_MASK,
+            TEST_DATA_DIR,
+            ts_metadata=TS_METADATA,
+            angle_increment=ANGULAR_SEARCH,
+            voxel_size=1.0,
+            tomogram_mask=TEST_EXTRACTION_MASK_INSIDE,
+        )
+        self.assertEqual(
+            job.search_origin, [70 - overhang, 15 - overhang, 30 - overhang]
+        )
+        self.assertEqual(job.search_size, [20 + 2 * overhang] * 3)
+
+        # the box is stored in the job file, so a loaded job searches the same volume
+        with NamedTemporaryFile(suffix=".json") as f:
+            job.write_to_json(pathlib.Path(f.name))
+            loaded_job = load_json_to_tmjob(pathlib.Path(f.name))
+        self.assertEqual(loaded_job.search_origin, job.search_origin)
+        self.assertEqual(loaded_job.search_size, job.search_size)
+
+        # the scores inside the mask should be the same as for the full tomogram
+        score, angle = job.start_job(0, return_volumes=True)
+        self.assertEqual(score.shape, tuple(job.search_size))
+        box = tuple(
+            slice(origin, origin + size)
+            for origin, size in zip(job.search_origin, job.search_size)
+        )
+        inside_mask = read_mrc(TEST_EXTRACTION_MASK_INSIDE)[box] > 0
+        score_diff = np.abs(score - read_mrc(TEST_SCORES)[box])[inside_mask].max()
+        self.assertLess(
+            score_diff,
+            1e-4,
+            msg="scores inside the tomogram mask should not change when only the "
+            "bounding box of the mask is searched",
+        )
+        ind = np.unravel_index(score.argmax(), score.shape)
+        self.assertEqual(ANGLE_ID, angle[ind])
+        self.assertSequenceEqual(
+            LOCATION, [i + origin for i, origin in zip(ind, job.search_origin)]
+        )
+
+        # a search range that is provided is not changed
+        job = TMJob(
+            "0",
+            10,
+            TEST_TOMOGRAM,
+            TEST_TEMPLATE,
+            TEST_MASK,
+            TEST_DATA_DIR,
+            ts_metadata=TS_METADATA,
+            angle_increment=ANGULAR_SEARCH,
+            voxel_size=1.0,
+            search_x=[0, TOMO_SHAPE[0]],
+            search_z=[20, 59],
+            tomogram_mask=TEST_EXTRACTION_MASK_INSIDE,
+        )
+        self.assertEqual(job.search_origin, [0, 15 - overhang, 20])
+        self.assertEqual(job.search_size, [TOMO_SHAPE[0], 20 + 2 * overhang, 39])
+
+        # the box should not go outside the tomogram
+        tomogram_mask_edge = np.zeros(TOMO_SHAPE, dtype=np.float32)
+        tomogram_mask_edge[95:, :3, 30:50] = 1
+        write_mrc(TEST_TOMOGRAM_MASK_EDGE, tomogram_mask_edge, 1.0)
+        job = TMJob(
+            "0",
+            10,
+            TEST_TOMOGRAM,
+            TEST_TEMPLATE,
+            TEST_MASK,
+            TEST_DATA_DIR,
+            ts_metadata=TS_METADATA,
+            angle_increment=ANGULAR_SEARCH,
+            voxel_size=1.0,
+            tomogram_mask=TEST_TOMOGRAM_MASK_EDGE,
+        )
+        # along x and y the mask with its overhang is smaller than the template, so
+        # the box is extended away from the side of the tomogram to fit the template
+        self.assertEqual(
+            job.search_origin, [TOMO_SHAPE[0] - TEMPLATE_SIZE, 0, 30 - overhang]
+        )
+        self.assertEqual(
+            job.search_size, [TEMPLATE_SIZE, TEMPLATE_SIZE, 20 + 2 * overhang]
+        )
+        # and it can be searched
+        score, _ = job.start_job(0, return_volumes=True)
+        self.assertEqual(score.shape, tuple(job.search_size))
+        self.assertTrue(np.isfinite(score).all())
 
     def test_splitting_with_offsets(self):
         # check if subjobs have correct offsets for the main job,

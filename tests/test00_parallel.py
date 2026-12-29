@@ -33,6 +33,7 @@ TEST_DATA_DIR = pathlib.Path(TEMP_DIR.name)
 TEST_TOMOGRAM = TEST_DATA_DIR.joinpath("tomogram.mrc")
 TEST_TEMPLATE = TEST_DATA_DIR.joinpath("template.mrc")
 TEST_MASK = TEST_DATA_DIR.joinpath("mask.mrc")
+TEST_TOMOGRAM_MASK = TEST_DATA_DIR.joinpath("tomogram_mask.mrc")
 
 
 class TestTMJob(unittest.TestCase):
@@ -68,10 +69,15 @@ class TestTMJob(unittest.TestCase):
         rng = np.random.default_rng(0)
         volume += rng.normal(loc=0, scale=0.1, size=volume.shape)
 
+        # tomogram mask that only has values around the particle
+        tomogram_mask = np.zeros(TOMO_SHAPE, dtype=np.float32)
+        tomogram_mask[70:90, 15:35, 30:50] = 1
+
         TEST_DATA_DIR.mkdir(exist_ok=True)
         write_mrc(TEST_MASK, mask, 1.0)
         write_mrc(TEST_TEMPLATE, template, 1.0)
         write_mrc(TEST_TOMOGRAM, volume, 1.0)
+        write_mrc(TEST_TOMOGRAM_MASK, tomogram_mask, 1.0)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -138,6 +144,34 @@ class TestTMJob(unittest.TestCase):
             msg="filtered tomogram file was not removed after the run finished",
         )
 
+    def test_parallel_manager_tomogram_mask(self):
+        # The tomogram mask only has values in the second of the two subvolumes.
+        # That subvolume should be searched and merged, and not the whole tomogram.
+        self.job.tomogram_mask = TEST_TOMOGRAM_MASK
+        score, angle = run_job_parallel(self.job, volume_splits=(2, 1, 1), gpu_ids=[0])
+        ind = np.unravel_index(score.argmax(), score.shape)
+
+        self.assertEqual(len(self.job.sub_jobs), 1)
+        sub_job = self.job.sub_jobs[0]
+        self.assertEqual(score.shape, TOMO_SHAPE)
+        self.assertTrue(score.max() > 0.931, msg="lcc max value lower than expected")
+        self.assertEqual(ANGLE_ID, angle[ind])
+        self.assertSequenceEqual(LOCATION, ind)
+        self.assertTrue(
+            np.all(np.isneginf(score[: sub_job.whole_start[0]])),
+            msg="the subvolume without tomogram mask values should not be searched",
+        )
+        self.assertEqual(
+            self.job.job_stats["search_space"],
+            np.prod(sub_job.sub_step) * self.job.n_rotations,
+            msg="search space should only count the subvolume that was searched",
+        )
+        self.assertEqual(
+            list(TEST_DATA_DIR.glob("*_filtered_tomogram.mrc")),
+            [],
+            msg="filtered tomogram file was not removed after the run finished",
+        )
+
     def test_split_job_efficiently(self):
         # test more volume splits than gpus
         # divisable
@@ -190,3 +224,24 @@ class TestTMJob(unittest.TestCase):
         jobs = split_job_efficiently(job, (1, 1, 1), 1)
         self.assertEqual(len(jobs), 1)
         self.assertIs(job, jobs[0])
+
+        # test a tomogram mask that leaves 1 of the 2 subvolumes
+        # the gpus should be filled by angle splits of the subvolume that is left
+        job = self.job.copy()
+        job.tomogram_mask = TEST_TOMOGRAM_MASK
+        jobs = split_job_efficiently(job, (2, 1, 1), 4)
+        self.assertEqual(len(job.sub_jobs), 1)
+        self.assertEqual(len(jobs), 4)
+        # on a single gpu the subvolume that is left is the only job to run
+        job = self.job.copy()
+        job.tomogram_mask = TEST_TOMOGRAM_MASK
+        jobs = split_job_efficiently(job, (2, 1, 1), 1)
+        self.assertEqual(len(jobs), 1)
+        self.assertIsNot(job, jobs[0])
+        self.assertLess(jobs[0].search_size[0], TOMO_SHAPE[0])
+        # same number of volume splits as subvolumes left by the mask
+        job = self.job.copy()
+        job.tomogram_mask = TEST_TOMOGRAM_MASK
+        jobs = split_job_efficiently(job, (4, 1, 1), 2)
+        self.assertEqual(len(job.sub_jobs), 2)
+        self.assertEqual(len(jobs), 2)

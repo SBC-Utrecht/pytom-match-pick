@@ -27,6 +27,44 @@ from pytom_tm.weights import (
 logger = logging.getLogger(__name__)
 
 
+def _mask_search_range(
+    mask: npt.NDArray[bool], axis: int, template_size: int
+) -> list[int, int]:
+    """Find the search range along an axis that is needed to score all the positions
+    in a tomogram mask: the extent of the mask along the axis, extended on both sides
+    by half the template size (the same overhang as used for splitting volumes) and
+    limited to the size of the tomogram. A mask close to a side of the tomogram can
+    leave a range that is smaller than the template, which cannot be searched; the
+    range is then extended away from that side to the size of the template.
+
+    Parameters
+    ----------
+    mask: npt.NDArray[bool]
+        boolean array with the shape of the tomogram, True for the positions of
+        interest; should have at least one True value
+    axis: int
+        axis to find the search range for
+    template_size: int
+        size of the template along the axis
+
+    Returns
+    -------
+    search_range: list[int, int]
+        start and end index of the search along the axis
+    """
+    other_axes = tuple(i for i in range(mask.ndim) if i != axis)
+    positions = np.flatnonzero(mask.any(axis=other_axes))
+    # use template_size//2 (+1 for odd sizes)
+    overhang = sum(divmod(template_size, 2))
+    size = mask.shape[axis]
+    start = max(0, int(positions[0]) - overhang)
+    end = min(size, int(positions[-1]) + 1 + overhang)
+    # the template needs to fit in the search volume
+    end = min(size, max(end, start + template_size))
+    start = max(0, min(start, end - template_size))
+    return [start, end]
+
+
 def load_json_to_tmjob(
     file_name: pathlib.Path, load_for_extraction: bool = True
 ) -> TMJob:
@@ -335,8 +373,11 @@ class TMJob:
         search_z: Optional[list[int, int]], default None
             restrict tomogram search region along the z-axis
         tomogram_mask: Optional[pathlib.Path], default None
-            when volume splitting tomograms, only subjobs where any(mask > 0) will be
-            generated
+            mask with the shape of the tomogram, only positions where mask > 0 are of
+            interest. Along each axis without a search range (search_x, search_y,
+            search_z) the search is restricted to the bounding box of the mask,
+            extended by half the template size. When volume splitting tomograms, only
+            subjobs where any(mask > 0) will be generated
         low_pass: Optional[float], default None
             optional low-pass filter (resolution in A) to apply to tomogram and template
         high_pass: Optional[float], default None
@@ -445,6 +486,39 @@ class TMJob:
                 "and template or annotated as 0."
             )
 
+        self.tomogram_mask = tomogram_mask
+        mask_positive = None
+        if tomogram_mask is not None:
+            temp = read_mrc(tomogram_mask)
+            if temp.shape != self.tomo_shape:
+                raise ValueError(
+                    "Tomogram mask does not have the same number of pixels as the "
+                    "tomogram.\n"
+                    f"Tomogram mask shape: {temp.shape}, "
+                    f"tomogram shape: {self.tomo_shape}"
+                )
+            mask_positive = temp > 0
+            if not np.any(mask_positive):
+                raise ValueError(
+                    "No values larger than 0 found in the tomogram mask: "
+                    f"{tomogram_mask}"
+                )
+            # Only the bounding box of the mask needs to be searched. A search range
+            # that was provided for an axis is kept as it is.
+            if None in (search_x, search_y, search_z):
+                search_x, search_y, search_z = [
+                    search_range
+                    if search_range is not None
+                    else _mask_search_range(
+                        mask_positive, axis, self.template_shape[axis]
+                    )
+                    for axis, search_range in enumerate((search_x, search_y, search_z))
+                ]
+                logger.info(
+                    "Restricting the search to the bounding box of the tomogram mask: "
+                    f"x {search_x}, y {search_y}, z {search_z}"
+                )
+
         search_origin = [
             x[0] if x is not None else 0 for x in (search_x, search_y, search_z)
         ]
@@ -471,19 +545,15 @@ class TMJob:
         ]
 
         logger.debug(f"origin, size = {self.search_origin}, {self.search_size}")
-        self.tomogram_mask = tomogram_mask
-        if tomogram_mask is not None:
-            temp = read_mrc(tomogram_mask)
-            if temp.shape != self.tomo_shape:
+        if mask_positive is not None:
+            search_slices = [
+                slice(origin, origin + size)
+                for origin, size in zip(self.search_origin, self.search_size)
+            ]
+            if not np.any(mask_positive[*search_slices]):
                 raise ValueError(
-                    "Tomogram mask does not have the same number of pixels as the "
-                    "tomogram.\n"
-                    f"Tomogram mask shape: {temp.shape}, "
-                    f"tomogram shape: {self.tomo_shape}"
-                )
-            if np.all(temp <= 0):
-                raise ValueError(
-                    "No values larger than 0 found in the tomogram mask: "
+                    "No values larger than 0 found in the tomogram mask inside the "
+                    "search volume (set by search_x, search_y and search_z): "
                     f"{tomogram_mask}"
                 )
 
@@ -825,7 +895,8 @@ class TMJob:
 
         search_size = self.search_size
         if self.tomogram_mask is not None:
-            # This should have some positve values after the check in the __init__
+            # This should have some positve values inside the search volume after the
+            # check in the __init__
             tomogram_mask = read_mrc(self.tomogram_mask)
         else:
             tomogram_mask = None
@@ -856,9 +927,13 @@ class TMJob:
             # check if this contains any of the unique data points are where
             # tomo_mask > 0
             if tomogram_mask is not None:
+                # whole_start is relative to the search volume of this job, while
+                # the mask has the shape of the full tomogram
                 slices = [
-                    slice(origin, origin + step)
-                    for origin, step in zip(whole_start, sub_step)
+                    slice(offset + start, offset + start + step)
+                    for offset, start, step in zip(
+                        self.search_origin, whole_start, sub_step
+                    )
                 ]
                 if np.all(tomogram_mask[*slices] <= 0):
                     # No non-masked unique data-points, skipping
